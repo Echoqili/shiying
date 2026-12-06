@@ -2,7 +2,7 @@
 
 本文件记录面向用户的版本变更。GitHub Release 说明会自动提取对应版本段落。
 
-## [未发布]
+## [1.0.4] - 2026-12-06
 
 ### 修复
 - 修复 YouTube 高分辨率格式缺失：yt-dlp 用 `node --permission -` 运行 JS 挑战求解器，而 Node 的权限模型禁止读文件；当系统里存在第三方注入的 `NODE_OPTIONS`（如某些 IDE 沙箱的 `--require`）时求解器会以 `ERR_ACCESS_DENIED` 退出，导致需要 n 签名的格式取不到。现在下载期间会临时移除 `NODE_OPTIONS`，结束后原样恢复。
