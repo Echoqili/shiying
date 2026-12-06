@@ -87,7 +87,7 @@ try:
               + core.read_text(encoding='utf-8') + '\nconsole.log(JSON.stringify({solver: typeof jsc}));\n')
     solver_env = {key: value for key, value in env.items() if key != 'NODE_OPTIONS'}
     probe = subprocess.run([str(node), '--permission', '-'], input=script, capture_output=True,
-                           text=True, timeout=120, env=solver_env)
+                           text=True, encoding='utf-8', timeout=120, env=solver_env)
     if probe.returncode or '"solver":"function"' not in probe.stdout:
         raise RuntimeError(f'Packaged JS challenge solver failed: rc={probe.returncode}, {probe.stderr[:300]!r}')
     print('PASS packaged JS challenge solver (EJS scripts + bundled Node)', flush=True)
