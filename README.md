@@ -2,7 +2,7 @@
 
 Windows 桌面应用，基于 yt-dlp + PySide6。支持视频/MP3、字幕、播放列表、多链接队列、取消重试，以及 Qoder 或自定义 AI 生成中文笔记。
 
-本项目自己的源码使用 [MIT 许可证](LICENSE)。第三方组件遵循各自的许可证。
+本项目自己的源码使用 [MIT 许可证](LICENSE)。第三方组件遵循各自的许可证，清单见 [第三方声明](#第三方声明)。
 
 ## Windows 下载（无需 Python）
 
@@ -127,21 +127,23 @@ ISCC.exe "/DAppVersion=$taskVersion" scripts/windows-installer.iss
 
 ## GitHub Actions 自动构建与发版
 
-- 每次推送代码或提交 Pull Request，`Windows tests` 自动执行代码检查与测试。
-- 在仓库 **Actions → Build Windows release → Run workflow** 手动运行，默认只构建测试包。成功后可在该次运行的 **Artifacts** 下载安装版、免安装 ZIP 和 SHA256 校验文件，保留 7 天。
-- 正式发版：先更新 `videodesk/__init__.py` 中的 `__version__`，提交并推送代码，再创建匹配的版本标签。例如版本更新为 `1.0.1` 后：
+推送代码或提 PR 时，`Windows tests` 跑代码检查、凭据扫描与测试（规则见 [docs/CI-GATES.md](docs/CI-GATES.md)）。**Actions → Build Windows release → Run workflow** 可手动构建测试包，产物（安装版、免安装 ZIP、校验文件）在该次运行的 Artifacts 里保留 1 天。
+
+发版先改 `videodesk/__init__.py` 的 `__version__`，提交推送后打同版本标签：
 
 ```powershell
 git tag v1.0.1
 git push origin v1.0.1
 ```
 
-推送 `v*` 标签会自动执行测试、Windows 打包、安装及卸载验证，上传并校验附件后公开 Release。版本标签必须与源码版本一致，已发布的版本不会被覆盖。安装包名称和界面版本均使用源码中的版本号。
+`v*` 标签会触发测试、打包、安装与卸载验证，通过后公开 Release。标签必须与源码版本一致，已发布版本不会被覆盖；手动运行时可填标签并勾选 `publish`，分支提交需与标签一致。全程用仓库自带的 `GITHUB_TOKEN`。
 
-手动运行也可填写版本标签并勾选 `publish`，此时所选分支的提交必须与标签指向的提交一致。发版使用仓库自带的 `GITHUB_TOKEN`，无需另配个人密钥。
+## 参与贡献
 
-测试使用本地 HTTP 视频和模拟 AI 服务，验证真实下载、音频分段、协议、密钥保护和故障恢复。Windows 打包程序应另行验证启动和工作进程通信。
+欢迎通过 Issues 报告复现步骤，或提交 Pull Request。请勿上传密钥、Cookies、个人下载内容及账号信息。
 
-测试范围见 [docs/TESTING.md](docs/TESTING.md)。欢迎通过 Issues 报告复现步骤，或提交 Pull Request；请勿上传密钥、Cookies、个人下载内容及账号信息。
+提交前先跑通本地测试，范围见 [docs/TESTING.md](docs/TESTING.md)：本地 HTTP 视频与模拟 AI 服务覆盖下载、音频分段、协议、密钥保护与故障恢复；打包后的程序另需验证启动与工作进程通信。
 
-第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，构建时会生成 `licenses/`。本应用未关联 yt-dlp、Qoder 或任何视频平台的官方品牌。
+## 第三方声明
+
+见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。构建时会生成 `licenses/`。本应用未关联 yt-dlp、Qoder 或任何视频平台的官方品牌。
