@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 import sys
-import sqlite3
 import time
 from pathlib import Path
 
@@ -57,32 +56,41 @@ try:
     note = next(e['note'] for e in events if e['event'] == 'note')
     assert Path(note['markdown']).is_file()
     print('PASS packaged transcript-to-summary workflow', flush=True)
-    # Exercise Firefox sync against a synthetic profile, never a user's real browser.
-    fake_appdata = fixture.root / 'fake-appdata'
-    fake_firefox = fake_appdata / 'Mozilla' / 'Firefox'
-    fake_profile = fake_firefox / 'Profiles' / 'test'
-    fake_profile.mkdir(parents=True)
-    (fake_firefox / 'profiles.ini').write_text('[InstallTEST]\nDefault=Profiles/test\n', encoding='utf-8')
-    connection = sqlite3.connect(fake_profile / 'cookies.sqlite')
-    try:
-        connection.execute('CREATE TABLE moz_cookies(host,name,value,path,expiry,isSecure,isHttpOnly,originAttributes)')
-        connection.execute('INSERT INTO moz_cookies VALUES(?,?,?,?,?,?,?,?)',
-                           ('.youtube.com', 'SAPISID', 'synthetic-cookie-only', '/', time.time()+3600, 1, 1, ''))
-        connection.commit()
-    finally:
-        connection.close()
-    original_appdata = env.get('APPDATA')
-    env['APPDATA'] = str(fake_appdata)
-    try:
-        worker({'action': 'firefox_sync', 'settings': fixture.settings})
-    finally:
-        if original_appdata is None:
-            env.pop('APPDATA', None)
-        else:
-            env['APPDATA'] = original_appdata
+    # Exercise Netscape cookie import with synthetic data, never a user's real browser.
+    cookies_file = fixture.root / 'synthetic-cookies.txt'
+    cookies_file.write_text(
+        '# Netscape HTTP Cookie File\n'
+        + '\t'.join(('.youtube.com', 'TRUE', '/', 'TRUE', str(int(time.time()) + 3600),
+                     'SAPISID', 'synthetic-cookie-only')) + '\n'
+        + '\t'.join(('.google.com', 'TRUE', '/', 'TRUE', str(int(time.time()) + 3600),
+                     'SID', 'must-not-read')) + '\n',
+        encoding='utf-8')
+    worker({'action': 'cookie_import', 'site': 'youtube', 'path': str(cookies_file),
+            'settings': fixture.settings})
     encrypted = (Path(env['SHIYING_DATA_DIR']) / 'youtube-session.json').read_text(encoding='utf-8')
     assert 'synthetic-cookie-only' not in encrypted
-    print('PASS packaged Firefox sync and encrypted session with synthetic profile', flush=True)
+    assert 'must-not-read' not in encrypted
+    exported = (Path(env['SHIYING_DATA_DIR']) / 'youtube-cookies.txt').read_text(encoding='utf-8')
+    assert 'synthetic-cookie-only' in exported and 'must-not-read' not in exported
+    print('PASS packaged Netscape import, site scoping and encrypted session', flush=True)
+    # The EJS solver scripts ship as package data and the solver runs on the bundled
+    # Node. If either is absent from the build, YouTube's n-signature cannot be
+    # solved and only low-resolution formats remain downloadable.
+    internal = exe.parent / '_internal'
+    solver = internal / 'yt_dlp_ejs' / 'yt' / 'solver'
+    lib, core = solver / 'lib.min.js', solver / 'core.min.js'
+    node = internal / 'playwright' / 'driver' / 'node.exe'
+    for component in (lib, core, node):
+        if not component.is_file():
+            raise RuntimeError(f'Missing packaged challenge-solver component: {component}')
+    script = (lib.read_text(encoding='utf-8') + '\nObject.assign(globalThis, lib);\n'
+              + core.read_text(encoding='utf-8') + '\nconsole.log(JSON.stringify({solver: typeof jsc}));\n')
+    solver_env = {key: value for key, value in env.items() if key != 'NODE_OPTIONS'}
+    probe = subprocess.run([str(node), '--permission', '-'], input=script, capture_output=True,
+                           text=True, timeout=120, env=solver_env)
+    if probe.returncode or '"solver":"function"' not in probe.stdout:
+        raise RuntimeError(f'Packaged JS challenge solver failed: rc={probe.returncode}, {probe.stderr[:300]!r}')
+    print('PASS packaged JS challenge solver (EJS scripts + bundled Node)', flush=True)
     native_env = env | {'QT_QPA_PLATFORM': 'windows'}
     native_screenshot = ROOT / 'docs' / 'native-preview.png'
     native_screenshot.unlink(missing_ok=True)

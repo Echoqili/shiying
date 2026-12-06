@@ -11,12 +11,14 @@ import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 
 APP_NAME = '拾影'
 ACTIVE = {'running', 'downloading', 'analyzing', 'transcribing', 'summarizing', 'processing'}
 SECRET_FIELDS = ('api_key', 'asr_key', 'qoder_pat')
+VIDEO_SUFFIXES = ('.mp4', '.mkv', '.webm', '.mov')
+AUDIO_SUFFIXES = ('.mp3', '.m4a')
 DEFAULTS = {
     'theme': 'cream',
     'output': str(Path.home() / 'Downloads' / '拾影'),
@@ -141,6 +143,38 @@ def parse_urls(text: str) -> list[str]:
     if not urls:
         raise ValueError('先粘贴一个视频链接。')
     return urls
+
+
+def video_identity(url: str) -> tuple[str, str] | None:
+    """Read the site and video id straight from a URL, with no network request.
+
+    Only the two sites the Cookie wizard knows are parsed. Anything else returns
+    None, so an unfamiliar URL shape can never be mistaken for an existing
+    download and block a real one.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    host = (parts.hostname or '').lower()
+    path = parts.path or ''
+    if host == 'youtu.be':
+        candidate = path.strip('/').split('/')[0]
+        return ('youtube', candidate) if candidate else None
+    if host == 'youtube.com' or host.endswith('.youtube.com'):
+        if path.startswith('/watch'):
+            identifiers = parse_qs(parts.query).get('v') or []
+            return ('youtube', identifiers[0]) if identifiers and identifiers[0] else None
+        match = re.match(r'^/(?:shorts|embed|live|v)/([^/?#]+)', path)
+        return ('youtube', match[1]) if match else None
+    if host == 'douyin.com' or host.endswith('.douyin.com'):
+        match = re.search(r'/(?:video|share/video)/(\d+)', path)
+        if match:
+            return 'douyin', match[1]
+        # Some share links only carry the video id as a query parameter.
+        identifiers = parse_qs(parts.query).get('modal_id') or []
+        return ('douyin', identifiers[0]) if identifiers and identifiers[0].isdigit() else None
+    return None
 
 
 def endpoint(base: str, route: str) -> str:

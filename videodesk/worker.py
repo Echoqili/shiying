@@ -16,9 +16,18 @@ def main():
         payload = json.loads(sys.stdin.read())
         settings = payload['settings']
         from .engine import run_task, test_connection
-        if payload.get('action') == 'firefox_sync':
-            from .firefox_sync import sync_youtube
-            sync_youtube(emit)
+        if payload.get('action') == 'cookie_import':
+            from pathlib import Path
+            from .netscape import import_netscape
+            import_netscape(Path(payload['path']), payload.get('site', 'youtube'), emit,
+                            user_agent=payload.get('user_agent', ''))
+        elif payload.get('action') == 'cookie_export':
+            from .netscape import export_netscape
+            export_netscape(payload.get('site', 'youtube'), emit)
+        elif payload.get('action') == 'cookie_clear':
+            from .netscape import clear_session
+            clear_session(payload.get('site', 'youtube'))
+            emit('done', detail='登录会话和明文导出文件已删除。')
         elif payload.get('action') == 'browser_login':
             import asyncio
             from pathlib import Path

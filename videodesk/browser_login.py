@@ -84,8 +84,13 @@ async def login(marker, emit, site='douyin'):
                 if time.monotonic() > deadline:
                     raise RuntimeError('登录等待超时，请重新打开登录。')
                 await asyncio.sleep(.3)
-            signed_in = save_session(await context.cookies(), await page.evaluate('navigator.userAgent'), site)
-            emit('done', detail='登录会话已加密保存，可以重试下载。' if signed_in else '已保存浏览器会话，但未检测到登录标记；如下载失败，请重新登录。')
+            user_agent = await page.evaluate('navigator.userAgent')
+            signed_in = save_session(await context.cookies(), user_agent, site)
+            from .netscape import export_netscape, session_label
+            exported = export_netscape(site)
+            detail = ('登录会话已加密保存，可以重试下载。' if signed_in
+                      else '已保存浏览器会话，但未检测到登录标记；如下载失败，请重新登录。')
+            emit('done', detail=detail + f' 已导出 {session_label(site)} Cookies 到：{exported}（明文文件，请自行保管）')
         finally:
             marker.unlink(missing_ok=True)
             await browser.close()

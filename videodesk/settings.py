@@ -109,19 +109,45 @@ class SettingsPage(QWidget):
         ffmpeg, ffprobe = find_tools(settings)
         self.tools_label = self.hint('FFmpeg / ffprobe：' + ('已就绪' if ffmpeg and ffprobe else '待配置；普通合并格式仍可下载'))
         dform.addRow('', self.tools_label)
-        self.browser_status = self.hint('使用独立浏览器登录；本站会话加密保存在本机，下载对应网站时自动使用。')
+        self.browser_status = self.hint('一键登录或导入 Cookies 后，会话加密保存在本机，下载时自动使用；也可导出 Netscape 文件供其他工具使用。')
         dform.addRow('网站登录', self.browser_status)
+        site_row = QHBoxLayout()
+        self.site_choice = QComboBox()
+        self.site_choice.addItem('YouTube', 'youtube')
+        self.site_choice.addItem('抖音', 'douyin')
+        site_row.addWidget(self.site_choice)
+        site_row.addStretch()
+        dform.addRow('目标网站', site_row)
+        ua_row = QHBoxLayout()
+        self.ua_choice = QComboBox()
+        self.ua_choice.addItem('自动（yt-dlp 默认 UA）', 'auto')
+        self.ua_choice.addItem('Chrome', 'chrome')
+        self.ua_choice.addItem('Edge', 'edge')
+        self.ua_choice.addItem('Firefox', 'firefox')
+        self.ua_choice.addItem('自定义', 'custom')
+        self.ua_choice.setToolTip('导入的 Cookies 来自哪个浏览器？选择与来源一致的 UA 可减少网站的校验失败。')
+        self.ua_choice.currentIndexChanged.connect(self.toggle_custom_ua)
+        ua_row.addWidget(self.ua_choice)
+        self.custom_ua = QLineEdit()
+        self.custom_ua.setPlaceholderText('粘贴完整 User-Agent 字符串')
+        self.custom_ua.setMinimumWidth(250)
+        ua_row.addWidget(self.custom_ua, 1)
+        self.toggle_custom_ua()
+        dform.addRow('Cookie 来源', ua_row)
         login_row = QHBoxLayout()
-        self.browser_button = button('登录抖音（Playwright）', lambda: self.start_browser_login('douyin'))
-        self.youtube_button = button('打开 Firefox 登录', self.open_firefox)
+        self.login_button = button('一键登录（Edge/Chrome）', self.start_browser_login)
         self.browser_save = button('完成登录，保存', self.finish_browser_login)
         self.browser_save.setEnabled(False)
-        login_row.addWidget(self.browser_button)
-        login_row.addWidget(self.youtube_button)
-        login_row.addWidget(self.browser_save)
+        self.import_button = button('导入 Cookies 文件', self.import_cookies)
+        self.export_button = button('导出 Netscape 文件', self.export_cookies)
+        self.clear_button = button('清除会话', self.clear_cookies)
+        for widget in (self.login_button, self.browser_save, self.import_button,
+                       self.export_button, self.clear_button):
+            login_row.addWidget(widget)
         dform.addRow('', login_row)
-        self.firefox_sync_button = button('同步 Firefox 的 YouTube 登录状态', self.sync_firefox)
-        dform.addRow('YouTube', self.firefox_sync_button)
+        self.session_status_label = self.hint('')
+        dform.addRow('', self.session_status_label)
+        self.refresh_session_status()
 
         _, tform = self.section('连接测试', '测试会发送一条简短请求，并消耗少量所选服务的额度。')
         self.test_button = button('测试总结连接', self.test)
@@ -146,18 +172,39 @@ class SettingsPage(QWidget):
         self.body.addWidget(card)
         return card, form
 
-    def start_browser_login(self, site='douyin'):
+    def site_buttons(self):
+        return (self.login_button, self.browser_save, self.import_button,
+                self.export_button, self.clear_button)
+
+    def set_site_busy(self, busy):
+        for widget in self.site_buttons():
+            widget.setEnabled(not busy)
+        if busy:
+            self.browser_save.setEnabled(False)
+
+    def current_site(self):
+        return self.site_choice.currentData()
+
+    def run_site_job(self, action, status, **extra):
         if self.browser_job:
             return
-        self.browser_marker = data_root() / ('login-' + uuid.uuid4().hex + '.ready')
-        self.browser_job = Job({'action': 'browser_login', 'site': site, 'settings': self.collect(), 'marker': str(self.browser_marker)}, self)
-        self.browser_button.setEnabled(False)
-        self.youtube_button.setEnabled(False)
-        self.firefox_sync_button.setEnabled(False)
-        self.browser_status.setText('正在打开独立登录浏览器…')
+        payload = {'action': action, 'site': self.current_site(), 'settings': self.collect(), **extra}
+        self.browser_job = Job(payload, self)
+        self.set_site_busy(True)
+        self.browser_status.setText(status)
         self.browser_job.event.connect(self.browser_event)
         self.browser_job.ended.connect(self.browser_ended)
         self.browser_job.start()
+
+    def refresh_session_status(self):
+        from .netscape import session_status
+        self.session_status_label.setText(' · '.join(session_status(site) for site in ('youtube', 'douyin')))
+
+    def start_browser_login(self):
+        if self.browser_job:
+            return
+        self.browser_marker = data_root() / ('login-' + uuid.uuid4().hex + '.ready')
+        self.run_site_job('browser_login', '正在打开独立登录浏览器…', marker=str(self.browser_marker))
 
     def browser_event(self, event):
         if event['event'] == 'browser_ready':
@@ -172,38 +219,43 @@ class SettingsPage(QWidget):
             self.browser_status.setText('正在加密保存会话…')
 
     def browser_ended(self, code):
-        self.browser_save.setEnabled(False)
-        self.browser_button.setEnabled(True)
-        self.youtube_button.setEnabled(True)
-        self.firefox_sync_button.setEnabled(True)
-        if code and self.browser_status.text() in ('正在打开独立登录浏览器…', '正在加密保存会话…'):
-            self.browser_status.setText('登录进程未完成，请重新打开登录。')
-        self.browser_marker.unlink(missing_ok=True)
+        self.set_site_busy(False)
+        if code and self.browser_status.text() in ('正在打开独立登录浏览器…', '正在加密保存会话…',
+                                                    '正在导入 Cookies…', '正在导出 Netscape Cookies…'):
+            self.browser_status.setText('会话操作未完成，请重新打开登录。')
+        if hasattr(self, 'browser_marker'):
+            self.browser_marker.unlink(missing_ok=True)
         if self.browser_job:
             self.browser_job.deleteLater()
         self.browser_job = None
+        self.refresh_session_status()
 
-    def open_firefox(self):
-        from .firefox_sync import firefox_executable
-        path = firefox_executable()
+    def toggle_custom_ua(self):
+        custom = self.ua_choice.currentData() == 'custom'
+        self.custom_ua.setVisible(custom)
+        self.custom_ua.setEnabled(custom)
+
+    def selected_user_agent(self):
+        from .netscape import resolve_user_agent
+        return resolve_user_agent(self.ua_choice.currentData(), self.custom_ua.text())
+
+    def import_cookies(self):
+        path, _ = QFileDialog.getOpenFileName(self, '选择 Netscape Cookies 文件', '', 'Cookies 文件 (*.txt *.cookies);;所有文件 (*)')
         if not path:
-            self.browser_status.setText('未找到 Firefox，请先安装 Firefox，再点击此按钮。')
             return
-        subprocess.Popen([path, 'https://www.youtube.com/watch?v=jNQXAC9IVRw'])
-        self.browser_status.setText('请在正常 Firefox 窗口登录并播放 YouTube 视频，再点击下方同步按钮。')
+        self.run_site_job('cookie_import', '正在导入 Cookies…', path=path,
+                          user_agent=self.selected_user_agent())
 
-    def sync_firefox(self):
-        if self.browser_job:
-            return
-        self.browser_marker = data_root() / ('login-' + uuid.uuid4().hex + '.ready')
-        self.browser_job = Job({'action': 'firefox_sync', 'settings': self.collect()}, self)
-        self.browser_button.setEnabled(False)
-        self.youtube_button.setEnabled(False)
-        self.firefox_sync_button.setEnabled(False)
-        self.browser_status.setText('正在同步 Firefox 的 YouTube 会话…')
-        self.browser_job.event.connect(self.browser_event)
-        self.browser_job.ended.connect(self.browser_ended)
-        self.browser_job.start()
+    def export_cookies(self):
+        self.run_site_job('cookie_export', '正在导出 Netscape Cookies…')
+
+    def clear_cookies(self):
+        from .netscape import session_label
+        site = self.current_site()
+        answer = QMessageBox.question(self, '清除会话',
+            f'确定清除 {session_label(site)} 的登录会话和明文导出文件吗？\n以后下载该网站时需要重新登录或导入 Cookies。')
+        if answer == QMessageBox.StandardButton.Yes:
+            self.run_site_job('cookie_clear', '正在清除会话…')
 
     def hint(self, text):
         widget = label(text, 'Muted', 12)
