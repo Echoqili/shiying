@@ -24,5 +24,18 @@ jobs:
         run: python scripts/prepare_tools.py --download
       - name: Lint
         run: python -m ruff check main.py videodesk scripts tests
+      # 内容级扫描：clean_workspace 的白名单只认固定路径，这里按结构找 cookie jar / 私钥 / 会话转储。
+      # 放在 Test 之前，泄漏能在几秒内失败，不必先等完整测试跑完。
+      - name: Secret scan
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python scripts/scan_secrets.py
       - name: Test
         run: python -m unittest discover -s tests -v
+      # --json 当作机器可读接口用：候选摘要写入 Job Summary，含凭据的残留直接判失败。
+      # 放在 Test 之后，此时 __pycache__ / tests/.tmp 已产生，正好验证收集逻辑对真实目录有效。
+      # 显式指定 UTF-8：runner 控制台默认 cp1252，脚本输出的中文摘要会编码失败。
+      - name: Workspace hygiene
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python scripts/check_workspace_hygiene.py

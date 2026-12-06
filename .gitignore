@@ -30,3 +30,6 @@ tasks.json
 !/docs/assets/
 !/docs/TESTING.md
 !/docs/INSTALL.md
+!/docs/CLEANUP.md
+!/docs/CI-GATES.md
+!/docs/RELEASE-NOTES-1.0.0.md

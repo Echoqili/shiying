@@ -65,6 +65,11 @@ jobs:
         run: .\.venv\Scripts\python.exe scripts/prepare_tools.py --download
       - name: Lint
         run: .\.venv\Scripts\python.exe -m ruff check main.py videodesk scripts tests
+      # 发布前再拦一次凭据泄漏：CI 通过后仍可能有新提交，别把 cookie jar 打进安装包。
+      - name: Secret scan
+        env:
+          PYTHONIOENCODING: utf-8
+        run: .\.venv\Scripts\python.exe scripts/scan_secrets.py
       - name: Test source
         run: .\.venv\Scripts\python.exe -m unittest discover -s tests -v
       - name: Build desktop application

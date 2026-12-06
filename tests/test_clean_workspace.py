@@ -1,0 +1,337 @@
+"""Tests for scripts/clean_workspace.py: what it collects, what it refuses, and how it empties the bin.
+
+The script binds its workspace root at import time (so it doubles as a CLI and a library),
+hence every test imports a fresh copy pointed at a throwaway directory. Nothing here ever
+touches the real working tree, and the recycle bin is faked rather than scanned - the real
+one holds tens of thousands of unrelated records.
+"""
+import importlib.util
+import io
+import json
+import os
+import struct
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+SCRIPT = Path(__file__).resolve().parent.parent / 'scripts' / 'clean_workspace.py'
+
+
+def load_module(root):
+    """Import a fresh copy of the cleaning script bound to `root`."""
+    spec = importlib.util.spec_from_file_location(f'clean_workspace_{uuid4().hex[:8]}', SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(os.environ, {'CLEAN_WS_ROOT': str(root)}):
+        spec.loader.exec_module(module)
+    return module
+
+
+def index_bytes(original, size=0, deleted=0, version=2):
+    """Build a v2 $I record the way Explorer lays it out."""
+    text = str(original)
+    return (struct.pack('<QQQ', version, size, deleted)
+            + struct.pack('<I', len(text))
+            + text.encode('utf-16-le'))
+
+
+class HelperTests(unittest.TestCase):
+    """Pure helpers that do not need a workspace on disk."""
+
+    def setUp(self):
+        self.cw = load_module(Path(tempfile.gettempdir()) / 'clean-workspace-helpers')
+
+    def test_human_switches_units_at_the_right_thresholds(self):
+        cases = {0: '0 B', 1023: '1023 B', 1024: '1.0 KB', 1536: '1.5 KB',
+                 1024 ** 2: '1.0 MB', 2 * 1024 ** 3: '2.0 GB'}
+        for size, expected in cases.items():
+            with self.subTest(size=size):
+                self.assertEqual(self.cw.human(size), expected)
+
+    def test_trash_key_normalises_separators_and_case(self):
+        self.assertEqual(self.cw._trash_key('D:\\PyWork\\Video\\'), 'd:/pywork/video')
+        self.assertEqual(self.cw._trash_key('D:/pywork/video'), 'd:/pywork/video')
+
+    def test_parse_index_reads_a_v2_record(self):
+        raw = index_bytes('D:\\pywork\\video\\build')
+        self.assertEqual(self.cw._parse_index(raw), 'D:\\pywork\\video\\build')
+
+    def test_parse_index_strips_a_trailing_nul(self):
+        text = 'D:\\pywork\\video\\build'
+        raw = (struct.pack('<QQQ', 2, 0, 0) + struct.pack('<I', len(text) + 1)
+               + (text + '\x00').encode('utf-16-le'))
+        self.assertEqual(self.cw._parse_index(raw), text)
+
+    def test_parse_index_rejects_malformed_records(self):
+        good = index_bytes('D:\\a')
+        cases = {
+            'version 1': struct.pack('<QQQ', 1, 0, 0) + good[24:],
+            'truncated': good[:20],
+            'trailing garbage': good + b'\x00\x00',
+            'lone surrogate': struct.pack('<QQQ', 2, 0, 0) + struct.pack('<I', 1) + b'\x00\xd8',
+        }
+        for name, raw in cases.items():
+            with self.subTest(name=name):
+                self.assertIsNone(self.cw._parse_index(raw))
+
+
+class WorkspaceCase(unittest.TestCase):
+    """Shared fixture: a throwaway workspace plus a fresh module bound to it."""
+
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name).resolve()
+        self.addCleanup(self._temp.cleanup)
+        self.cw = load_module(self.root)
+
+    def make(self, name, data=b'x' * 16):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def mkdir(self, name):
+        path = self.root / name
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def paths(self, group=None):
+        return [self.cw.rel(p) for g, p, _ in self.cw.collect() if group in (None, g)]
+
+    def run_cli(self, *argv, entries=()):
+        """Call main() with argv; `entries` stands in for the recycle bin contents."""
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, 'argv', ['clean_workspace.py', *argv]), \
+                patch.object(self.cw, '_trash_entries', lambda: iter(entries)), \
+                redirect_stdout(out), redirect_stderr(err):
+            code = self.cw.main()
+        return code, out.getvalue(), err.getvalue()
+
+
+class CollectTests(WorkspaceCase):
+    def test_safe_group_covers_caches_logs_and_archives(self):
+        self.make('videodesk/__pycache__/engine.cpython-314.pyc')
+        self.make('.pytest_cache/v/cache/lastfailed')
+        self.make('.ruff_cache/0.1/x')
+        self.make('tests/.tmp/probe.bin')
+        self.make('build/Shiying/COLLECT.toc')
+        self.make('.cache/build-1.log')
+        self.make('.cache/ffmpeg.zip')
+        self.make('.cache/installer-output/setup.exe')
+        self.make('.cache/actionlint/actionlint.exe')
+        self.make('.cache/release-cloud/app.zip')
+        self.make('.cache/diagnostic-icuuc.dll')
+        self.make('.cache/keep-me.json')  # neither log/zip nor a known temp dir
+
+        expected = {
+            'videodesk/__pycache__', '.pytest_cache', '.ruff_cache', 'tests/.tmp', 'build',
+            '.cache/build-1.log', '.cache/ffmpeg.zip', '.cache/installer-output',
+            '.cache/actionlint', '.cache/release-cloud', '.cache/diagnostic-icuuc.dll',
+        }
+        self.assertEqual(set(self.paths('safe')), expected)
+
+    def test_bulky_and_sensitive_groups_are_kept_apart(self):
+        self.make('dist/Shiying/Shiying.exe')
+        self.make('dist/Shiying-1.0.3-local-unverified/Shiying.exe')
+        self.make('dist/release/Shiying-1.0.0.zip')
+        self.make('downloads/site-tests/a.mp4')
+        self.make('downloads/douyin-test/b.mp4')
+        self.make('downloads/douyin-verified/c.mp4')
+        self.make('downloads/_edge-profile/Cookies')
+        self.make('downloads/_save_edge_session.py')
+
+        self.assertEqual(set(self.paths('bulky')), {
+            'dist/Shiying', 'dist/Shiying-1.0.3-local-unverified', 'dist/release',
+            'downloads/site-tests', 'downloads/douyin-test', 'downloads/douyin-verified',
+        })
+        self.assertEqual(set(self.paths('sensitive')),
+                         {'downloads/_edge-profile', 'downloads/_save_edge_session.py'})
+
+    def test_source_and_runtime_dirs_are_never_walked(self):
+        self.make('videodesk/engine.py')
+        self.make('.venv/Lib/site-packages/x/__pycache__/m.pyc')
+        self.make('tools/ffmpeg.exe')
+        self.make('docs/CLEANUP.md')
+        self.make('third_party/lib/__pycache__/p.pyc')
+        self.make('dist/Shiying/_internal/__pycache__/q.pyc')
+
+        found = self.paths()
+        for prefix in ('.venv', 'tools', 'docs', 'third_party'):
+            self.assertFalse([p for p in found if p.startswith(prefix)], prefix)
+        self.assertNotIn('dist/Shiying/_internal/__pycache__', found)
+
+    def test_caches_under_a_removed_parent_are_collapsed(self):
+        self.make('build/__pycache__/spec.pyc')
+        self.make('build/Shiying/x.toc')
+        self.make('tests/.tmp/probe/__pycache__/x.pyc')
+
+        found = self.paths('safe')
+        self.assertIn('build', found)
+        self.assertIn('tests/.tmp', found)
+        self.assertFalse([p for p in found if '__pycache__' in p], 'sub-entries must not repeat')
+
+    def test_add_ignores_duplicates_and_missing_paths(self):
+        items = []
+        present = self.mkdir('dist/Shiying')
+        self.cw.add(items, 'bulky', present, 'first')
+        self.cw.add(items, 'bulky', present, 'second')
+        self.cw.add(items, 'bulky', self.root / 'absent', 'missing')
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0][2], 'first')
+
+
+class GuardTests(WorkspaceCase):
+    def test_inside_rejects_the_root_and_anything_outside(self):
+        self.assertTrue(self.cw.inside(self.mkdir('build')))
+        self.assertFalse(self.cw.inside(self.root))
+        self.assertFalse(self.cw.inside(self.root.parent))
+        with tempfile.TemporaryDirectory() as other:
+            self.assertFalse(self.cw.inside(Path(other) / 'x'))
+
+    def test_protected_blocks_sources_but_allows_cache_names(self):
+        self.make('videodesk/engine.py')
+        self.make('videodesk/__pycache__/engine.pyc')
+        self.make('tools/ffmpeg.exe')
+
+        self.assertTrue(self.cw.protected(self.root / 'videodesk'))
+        self.assertTrue(self.cw.protected(self.root / 'videodesk' / 'engine.py'))
+        self.assertTrue(self.cw.protected(self.root / 'tools'))
+        self.assertFalse(self.cw.protected(self.root / 'videodesk' / '__pycache__'))
+        self.assertFalse(self.cw.protected(self.root / 'build'))
+
+
+class CliTests(WorkspaceCase):
+    def test_purge_without_apply_is_refused(self):
+        victim = self.make('build/Shiying/x.toc')
+        code, _, err = self.run_cli('--purge')
+        self.assertEqual(code, 2)
+        self.assertTrue(victim.exists(), 'a refusal must not delete anything')
+        self.assertIn('--apply', err)
+
+    def test_dry_run_lists_candidates_without_touching_them(self):
+        victim = self.make('.cache/build-1.log', b'y' * 2048)
+        code, out, _ = self.run_cli()
+        self.assertEqual(code, 0)
+        self.assertIn('.cache/build-1.log', out)
+        self.assertIn('只列清单', out)
+        self.assertTrue(victim.exists())
+
+    def test_apply_purge_deletes_only_the_named_path(self):
+        self.make('build/Shiying/x.toc', b'z' * 4096)
+        keep = self.make('.cache/build-1.log')
+        code, out, err = self.run_cli('--apply', '--purge', '--only', 'build')
+        self.assertEqual(code, 0, err)
+        self.assertFalse((self.root / 'build').exists())
+        self.assertTrue(keep.exists())
+        self.assertIn('OK    build', out)
+        self.assertIn('抹掉 0 条记录', out)
+
+    def test_only_accepts_both_hidden_and_dot_slash_forms(self):
+        # `strip('./')` used to eat the leading dot of `.cache`, so hidden dirs never matched.
+        first = self.make('.cache/a.log')
+        second = self.make('.cache/b.zip')
+        code, _, err = self.run_cli('--apply', '--purge',
+                                    '--only', './.cache/a.log', '--only', '.cache/b.zip')
+        self.assertEqual(code, 0, err)
+        self.assertFalse(first.exists())
+        self.assertFalse(second.exists())
+
+    def test_unknown_only_path_exits_with_refusal(self):
+        self.make('build/Shiying/x.toc')
+        code, _, err = self.run_cli('--apply', '--only', 'no/such/thing')
+        self.assertEqual(code, 2)
+        self.assertIn('一个都没匹配上', err)
+        self.assertTrue((self.root / 'build').exists())
+
+    def test_min_size_and_json_output(self):
+        self.make('.cache/small.log', b'1' * 10)
+        self.make('.cache/big.log', b'2' * 3000)
+        code, out, err = self.run_cli('--json', '--group', 'safe', '--min-size', '1000')
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload['group'], 'safe')
+        self.assertEqual([r['path'] for r in payload['items']], ['.cache/big.log'])
+        self.assertEqual(payload['items'][0]['kind'], 'file')
+        self.assertGreaterEqual(payload['items'][0]['size'], 3000)
+
+    def test_sensitive_group_needs_explicit_yes(self):
+        profile = self.make('downloads/_edge-profile/Cookies')
+        code, _, err = self.run_cli('--apply', '--group', 'sensitive')
+        self.assertEqual(code, 2)
+        self.assertTrue(profile.exists(), 'credentials must survive an unconfirmed run')
+        self.assertIn('--yes', err)
+
+    def test_group_all_without_yes_skips_credentials_but_cleans_the_rest(self):
+        profile = self.make('downloads/_edge-profile/Cookies')
+        leftover = self.make('build/Shiying/x.toc')
+        code, _, err = self.run_cli('--apply', '--purge', '--group', 'all')
+        self.assertEqual(code, 0, err)
+        self.assertTrue(profile.exists())
+        self.assertFalse(leftover.exists())
+        self.assertIn('已跳过 sensitive', err)
+
+    def test_protected_path_is_refused_at_deletion_time(self):
+        engine = self.make('videodesk/engine.py')
+        with patch.object(self.cw, 'collect',
+                          lambda: [('safe', self.root / 'videodesk', 'source tree')]):
+            code, _, err = self.run_cli('--apply', '--only', 'videodesk')
+        self.assertEqual(code, 1, 'a skipped path counts as a failure')
+        self.assertTrue(engine.exists())
+        self.assertIn('受保护路径', err)
+
+
+class TrashTests(WorkspaceCase):
+    def fake_entry(self, original, payload, index_name):
+        index = self.root / 'trash' / index_name
+        index.parent.mkdir(parents=True, exist_ok=True)
+        index.write_bytes(b'')
+        return (str(original), index, payload)
+
+    def test_empty_trash_for_wipes_only_the_named_trees(self):
+        profile = self.root / 'downloads' / '_edge-profile'
+        cookie = profile / 'Default' / 'Cookies'
+        cookie.parent.mkdir(parents=True)
+        cookie.write_bytes(b'c' * 4096)
+        unrelated = self.make('keep/other.bin', b'o' * 100)
+
+        entries = [
+            self.fake_entry(profile, profile, '$I000001'),
+            self.fake_entry(cookie, cookie, '$I000002'),
+            self.fake_entry(unrelated, unrelated, '$I000003'),
+        ]
+        with patch.object(self.cw, '_trash_entries', lambda: iter(entries)):
+            count, freed = self.cw.empty_trash_for([profile])
+
+        self.assertEqual(count, 2, 'parent record plus the child record it covered')
+        self.assertEqual(freed, 4096, 'a covered child must not be counted twice')
+        self.assertFalse(profile.exists())
+        self.assertTrue(unrelated.exists())
+        self.assertTrue((self.root / 'trash' / '$I000003').exists())
+
+    def test_empty_trash_for_returns_zero_when_nothing_matches(self):
+        other = self.make('keep/other.bin')
+        entries = [self.fake_entry(other, other, '$I000020')]
+        with patch.object(self.cw, '_trash_entries', lambda: iter(entries)):
+            self.assertEqual(self.cw.empty_trash_for([self.root / 'nope']), (0, 0))
+        self.assertTrue(other.exists(), 'an unmatched record must stay in the bin')
+
+    def test_purge_reports_the_recycle_bin_pass(self):
+        (self.root / 'build').mkdir()
+        (self.root / 'build' / 'x.toc').write_bytes(b'b' * 1024)
+        recycled = self.root / 'trash' / 'build'
+        recycled.mkdir(parents=True)
+        (recycled / 'x.toc').write_bytes(b'b' * 1024)
+        entries = [self.fake_entry(self.root / 'build', recycled, '$I000010')]
+
+        code, out, err = self.run_cli('--apply', '--purge', '--only', 'build', entries=entries)
+        self.assertEqual(code, 0, err)
+        self.assertFalse((self.root / 'build').exists())
+        self.assertFalse(recycled.exists())
+        self.assertIn('抹掉 1 条记录', out)
+
+
+if __name__ == '__main__':
+    unittest.main()
