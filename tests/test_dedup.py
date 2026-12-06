@@ -110,6 +110,61 @@ class DedupTests(unittest.TestCase):
         logs = [data['detail'] for kind, data in self.events if kind == 'log']
         self.assertTrue(any('不重复下载' in line for line in logs), logs)
 
+    def test_reuse_fetches_missing_subtitles_when_requested(self):
+        self.make_video(f'Me at the zoo [{VIDEO_ID}] [兼容].mp4')
+        # Kept absent until the fetch runs, so the reuse path really has none.
+        subtitle = self.root / f'Me at the zoo [{VIDEO_ID}].zh-Hans.vtt'
+        seen = {}
+
+        class SubtitleOnlyDownloader:
+            def __init__(self, options, allow_playlist):
+                seen['options'] = options
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                return False
+
+            def extract_info(self, url, download=True):
+                subtitle.write_text('WEBVTT\n', encoding='utf-8')
+                return {'requested_subtitles': {'zh-Hans': {'filepath': str(subtitle)}}}
+
+        with patch('videodesk.engine.build_downloader', SubtitleOnlyDownloader), \
+                patch('videodesk.browser_login.load_session', lambda site: {}):
+            records = download(self.task(subtitles=True), DEFAULTS | {'output': str(self.root)}, self.emit)
+        self.assertEqual(records[0]['subtitles'], [str(subtitle)])
+        self.assertTrue(seen['options']['skip_download'],
+                        'the subtitle fetch must not download the media again')
+        self.assertNotIn('format', seen['options'],
+                         'format selection must not block a subtitle-only fetch')
+        logs = [data['detail'] for kind, data in self.events if kind == 'log']
+        self.assertTrue(any('补抓' in line for line in logs), logs)
+
+    def test_existing_subtitles_are_not_fetched_again(self):
+        self.make_video(f'Me at the zoo [{VIDEO_ID}] [兼容].mp4')
+        (self.root / f'Me at the zoo [{VIDEO_ID}].zh-Hans.vtt').write_text('WEBVTT\n', encoding='utf-8')
+        with patch('videodesk.engine.build_downloader', side_effect=AssertionError('must not fetch')), \
+                patch('videodesk.browser_login.load_session', lambda site: {}):
+            records = download(self.task(subtitles=True), DEFAULTS | {'output': str(self.root)}, self.emit)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(len(records[0]['subtitles']), 1)
+
+    def test_subtitle_fetch_failure_keeps_the_existing_file(self):
+        video = self.make_video(f'Me at the zoo [{VIDEO_ID}] [兼容].mp4')
+
+        def broken(options, allow_playlist):
+            raise RuntimeError('subtitle source unavailable')
+
+        with patch('videodesk.engine.build_downloader', broken), \
+                patch('videodesk.browser_login.load_session', lambda site: {}):
+            records = download(self.task(subtitles=True), DEFAULTS | {'output': str(self.root)}, self.emit)
+        self.assertEqual(len(records), 1, 'a subtitle failure must not fail the task')
+        self.assertEqual(records[0]['file'], str(video))
+        self.assertEqual(records[0]['subtitles'], [])
+        logs = [data['detail'] for kind, data in self.events if kind == 'log']
+        self.assertTrue(any('补抓字幕失败' in line for line in logs), logs)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -174,6 +174,28 @@ def existing_record(task: dict, settings: dict) -> dict | None:
     return None
 
 
+def fetch_subtitles(task: dict, options: dict, session: dict, session_site: str, emit) -> list[str]:
+    """Write the subtitle files for a video whose media is already on disk.
+
+    ``skip_download`` keeps yt-dlp away from the media while the subtitle
+    post-processors still run, so this costs one metadata request and writes
+    only subtitle files next to the existing download. Format selection is
+    dropped along with the postprocessors: nothing is being downloaded, and an
+    unavailable format must not keep the subtitles from being fetched.
+    """
+    from .browser_login import apply_session
+    subtitle_options = dict(options, skip_download=True)
+    subtitle_options.pop('format', None)
+    subtitle_options.pop('postprocessors', None)
+    with build_downloader(subtitle_options, allow_playlist=False) as downloader:
+        if session:
+            apply_session(downloader, session, session_site)
+        with solver_environment():
+            info = downloader.extract_info(task['url'], download=True)
+    return [value.get('filepath') for value in (info.get('requested_subtitles') or {}).values()
+            if value.get('filepath')]
+
+
 def download(task: dict, settings: dict, emit) -> list[dict]:
     from yt_dlp.postprocessor.common import PostProcessor
 
@@ -187,12 +209,6 @@ def download(task: dict, settings: dict, emit) -> list[dict]:
     youtube = hostname in ('youtube.com', 'youtu.be') or hostname.endswith('.youtube.com')
     session_site = 'douyin' if douyin else 'youtube'
     session = load_session(session_site) if douyin or youtube else {}
-    ready = existing_record(task, settings)
-    if ready:
-        emit('log', detail='该视频已在下载目录中，直接复用现有文件，不重复下载。')
-        emit('artifact', item=ready)
-        emit('progress', status='processing', progress=95, detail='已复用下载目录中的现有文件')
-        return [ready]
     if session.get('user_agent'):
         options['http_headers'] = {'User-Agent': session['user_agent']}
     options['logger'] = Logger(emit, settings)
@@ -206,6 +222,21 @@ def download(task: dict, settings: dict, emit) -> list[dict]:
     node = find_js_runtime()
     if node:
         options['js_runtimes'] = {'node': {'path': node}, 'deno': {}}
+    ready = existing_record(task, settings)
+    if ready:
+        emit('log', detail='该视频已在下载目录中，直接复用现有文件，不重复下载。')
+        if task.get('subtitles') and not ready['subtitles']:
+            try:
+                ready['subtitles'] = fetch_subtitles(task, options, session, session_site, emit)
+                emit('log', detail=(f'已为现有文件补抓 {len(ready["subtitles"])} 个字幕。'
+                                    if ready['subtitles'] else '该视频没有可用字幕。'))
+            except Exception as error:
+                # The media is already on disk; a subtitle failure must neither
+                # discard the file nor fail the task.
+                emit('log', detail=f'补抓字幕失败，已保留现有文件：{redact(str(error), settings)}')
+        emit('artifact', item=ready)
+        emit('progress', status='processing', progress=95, detail='已复用下载目录中的现有文件')
+        return [ready]
     last = [0.0]
 
     def progress(data):
