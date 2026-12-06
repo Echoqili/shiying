@@ -12,14 +12,22 @@
   python scripts/clean_workspace.py --apply --group bulky    # 删大体积产物
   python scripts/clean_workspace.py --apply --group sensitive --yes   # 删凭据目录
   python scripts/clean_workspace.py --apply --group all --purge --yes # 删除并清空回收站记录
+  python scripts/clean_workspace.py --trash-only                     # 只列回收站里本工作区的记录
+  python scripts/clean_workspace.py --trash-only --apply             # 只抹这些记录，不动现存文件
 
 关于 --purge：本机（以及多数 Windows 沙箱环境）会把底层删除操作统一重定向到回收站，
 所以单纯 rmtree 并不会释放磁盘。--purge 会在删除后接着清掉回收站里对应的 $R/$I 记录，
 这才真正腾出空间。不加 --purge 则只移入回收站，可从回收站还原。
 
+关于 --trash-only：有些残留早就从工作区消失了，只剩回收站里的副本，--only 点不到名，
+--apply 又会顺带删掉现存的 dist/downloads。--trash-only 只认回收站记录，按工作区前缀匹配，
+不进入候选池、不碰任何现存文件。默认只列清单，加 --apply 才抹除。
+--limit 用于分轮处理（回收站可能上万条，一次全删既慢又容易被环境的删除限额打断）。
+
 退出码：0 正常；1 有项目删除失败（通常是被进程占用）；2 参数被拒绝。
 """
 import argparse
+import datetime
 import json
 import os
 import shutil
@@ -72,6 +80,14 @@ def human(n):
             return f'{n:.0f} {unit}' if unit == 'B' else f'{n:.1f} {unit}'
         n /= 1024
     return f'{n:.1f} GB'
+
+
+def _positive(raw):
+    """argparse 用的正整数校验：--limit 0 会让一轮什么都没做却看起来成功。"""
+    value = int(raw)
+    if value < 1:
+        raise argparse.ArgumentTypeError('必须是 ≥ 1 的整数')
+    return value
 
 
 def rel(path):
@@ -212,34 +228,82 @@ def _trash_entries():
                 yield original, index, sid / ('$R' + index.name[2:])
 
 
-def empty_trash_for(paths):
-    """抹掉这些路径（含其子项）在回收站中的记录，返回 (条数, 释放字节)。
+FILETIME_EPOCH = 11644473600  # 1601-01-01 到 1970-01-01 的秒数，$I 里存的是 FILETIME
 
-    只处理点名的路径，绝不整站清空；孤儿记录（$R 已不在）也顺手收回。
-    """
+
+def _index_deleted(raw):
+    """从 $I 里取出删除时间；为 0、越界或长度不足返回 None。"""
+    if len(raw) < 24:
+        return None
+    stamp = struct.unpack('<Q', raw[16:24])[0]
+    if not stamp:
+        return None
+    try:
+        return datetime.datetime.fromtimestamp(stamp / 10 ** 7 - FILETIME_EPOCH)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _trash_victims(paths):
+    """产出回收站中落在这些路径之下的记录：(原始路径, $I 索引, $R 数据)。"""
     wanted = [_trash_key(Path(p).resolve()) for p in paths]  # 回收站记的是绝对路径
-    victims = []
     for original, index, payload in _trash_entries():
         key = _trash_key(original)
         if any(key == w or key.startswith(w + '/') for w in wanted):
-            victims.append((payload, index))
-    if not victims:
+            yield original, index, payload
+
+
+def trash_records(paths=None):
+    """列出这些路径（默认工作区根）在回收站中的记录，含体积与删除时间。
+
+    $R 已不在的孤儿记录 size 为 0、alive 为假：只剩一条 $I 索引可收。
+    """
+    records = []
+    for original, index, payload in _trash_victims(paths or [ROOT]):
+        try:
+            raw = index.read_bytes()
+        except OSError:
+            raw = b''
+        alive = payload.exists()
+        records.append({'path': original, 'size': du(payload) if alive else 0,
+                        'deleted': _index_deleted(raw), 'alive': alive,
+                        'payload': payload, 'index': index})
+    return records
+
+
+def empty_trash_for(paths, limit=None):
+    """抹掉这些路径（含其子项）在回收站中的记录，返回 (条数, 释放字节)。
+
+    只处理点名的路径，绝不整站清空；孤儿记录（$R 已不在）也顺手收掉索引。
+    limit 限制本轮处理的记录条数——注意一条记录可能是个大目录，
+    所以限制的是记录数，不是目录内部的文件数。给了 limit 时优先挑体积最大的，
+    因为每轮的操作数有限，先吃大的才划算。
+    """
+    rows = []
+    for original, index, payload in _trash_victims(paths):
+        alive = payload.exists()
+        rows.append({'path': str(original), 'index': index, 'payload': payload,
+                     'size': du(payload) if alive else 0})
+    if not rows:
         return 0, 0
 
-    victims.sort(key=lambda v: len(str(v[0])))  # 先删父目录，避免留下孤儿
-    dirs = [p for p, _ in victims if p.is_dir()]
+    rows.sort(key=lambda r: (len(r['path']), r['path']))  # 先删父目录，避免留下孤儿
+    if limit is not None:
+        rows = sorted(rows, key=lambda r: -r['size'])[:max(limit, 0)]
+        rows.sort(key=lambda r: (len(r['path']), r['path']))
+
+    dirs = [r['payload'] for r in rows if r['payload'].is_dir()]
     freed = 0
-    for payload, _ in victims:
-        if any(other != payload and other in payload.parents for other in dirs):
+    for r in rows:
+        if not r['payload'].exists():
+            continue
+        if any(other != r['payload'] and other in r['payload'].parents for other in dirs):
             continue  # 已被上层目录统计过
-        if payload.exists():
-            try:
-                freed += du(payload)
-            except OSError:
-                pass
+        freed += r['size']
 
     count = 0
-    for payload, index in victims:
+    for r in rows:
+        payload, index = r['payload'], r['index']
         try:
             if payload.exists():
                 if payload.is_dir():
@@ -270,6 +334,52 @@ def remove(path, purge):
     return 'recycle bin'
 
 
+def trash_only(args):
+    """--trash-only 的实现：只处理本工作区在回收站里的记录，不碰现存文件。"""
+    records = trash_records()
+    total = sum(r['size'] for r in records)
+
+    if args.json:
+        payload = {
+            'root': str(ROOT), 'trash_only': True, 'total_size': total,
+            'records': [{'path': r['path'], 'size': r['size'], 'alive': r['alive'],
+                         'deleted': r['deleted'].isoformat() if r['deleted'] else None}
+                        for r in records],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    mode = '抹除回收站记录（不可恢复）' if args.apply else '只列清单（未抹除任何记录）'
+    print(f'工作区: {ROOT}')
+    print(f'模式: {mode} | 回收站记录: {len(records)} 条 · {human(total)}\n')
+    if not records:
+        print('回收站里没有本工作区的记录，已经干净。')
+        return 0
+
+    shown = sorted(records, key=lambda r: -r['size'])[:15]
+    print(f'{"删除时间":<18}{"体积":>10}  原始路径')
+    for r in shown:
+        when = r['deleted'].strftime('%Y-%m-%d %H:%M') if r['deleted'] else '未知'
+        note = '' if r['alive'] else '  [仅索引，数据已不在]'
+        print(f'{when:<18}{human(r["size"]):>10}  {r["path"]}{note}')
+    if len(records) > len(shown):
+        print(f'  …… 其余 {len(records) - len(shown)} 条略')
+
+    if not args.apply:
+        print('\n以上仅为回收站记录清单，现存文件与回收站都没有被改动；加 --apply 才会抹除。')
+        return 0
+
+    count, freed = empty_trash_for([ROOT], limit=args.limit)
+    print(f'\n抹除回收站记录 {count} 条，释放 {human(freed)}')
+    left = len(records) - count
+    if left > 0 and args.limit is not None:
+        print(f'仍有约 {left} 条未处理：--limit 每轮只处理 {args.limit} 条，再跑一次接着删。')
+    elif left > 0:
+        print(f'仍有 {left} 条未能抹除，多半被进程占用或权限不足。', file=sys.stderr)
+        return 1
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description='列出或清理工作区构建产物（默认只列不删）')
     parser.add_argument('--group', default=None, choices=(*GROUPS, 'all'),
@@ -277,12 +387,29 @@ def main():
     parser.add_argument('--apply', action='store_true', help='真正执行删除，默认走回收站')
     parser.add_argument('--purge', action='store_true',
                         help='配合 --apply：删完再抹掉回收站记录，真正释放磁盘')
+    parser.add_argument('--trash-only', action='store_true',
+                        help='只处理回收站里本工作区的残留记录，不碰现存文件；默认只列清单')
+    parser.add_argument('--limit', type=_positive, default=None, metavar='N',
+                        help='配合 --trash-only --apply：本轮最多抹除 N 条记录')
     parser.add_argument('--yes', action='store_true', help='删除 sensitive 组时必须显式确认')
     parser.add_argument('--min-size', type=int, default=0, metavar='BYTES', help='忽略小于该体积的项目')
     parser.add_argument('--only', action='append', metavar='PATH',
                         help='只处理指定路径（相对工作区，可重复），仍受保护校验与 --yes 约束')
     parser.add_argument('--json', action='store_true', help='输出 JSON，便于接入 CI')
     args = parser.parse_args()
+
+    if args.trash_only:
+        # 这条支路不读候选池，混进分组/点名参数只会让人以为它也在管现存文件
+        clashes = [flag for flag, given in (('--group', args.group is not None),
+                                           ('--only', bool(args.only)),
+                                           ('--purge', args.purge),
+                                           ('--min-size', args.min_size),
+                                           ('--yes', args.yes)) if given]
+        if clashes:
+            print(f'--trash-only 不接受 {", ".join(clashes)}：'
+                  '它只处理回收站记录，与现存文件的分组/点名无关。', file=sys.stderr)
+            return 2
+        return trash_only(args)
 
     if args.purge and not args.apply:
         print('--purge 只配合 --apply 使用；当前什么也没做。', file=sys.stderr)

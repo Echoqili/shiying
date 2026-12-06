@@ -5,6 +5,7 @@ hence every test imports a fresh copy pointed at a throwaway directory. Nothing 
 touches the real working tree, and the recycle bin is faked rather than scanned - the real
 one holds tens of thousands of unrelated records.
 """
+import datetime
 import importlib.util
 import io
 import json
@@ -19,6 +20,11 @@ from unittest.mock import patch
 from uuid import uuid4
 
 SCRIPT = Path(__file__).resolve().parent.parent / 'scripts' / 'clean_workspace.py'
+
+
+def filetime(moment):
+    """把 aware/naive datetime 换成 $I 里的 FILETIME 计数。"""
+    return int((moment.timestamp() + 11644473600) * 10 ** 7)
 
 
 def load_module(root):
@@ -76,6 +82,21 @@ class HelperTests(unittest.TestCase):
         for name, raw in cases.items():
             with self.subTest(name=name):
                 self.assertIsNone(self.cw._parse_index(raw))
+
+    def test_index_deleted_decodes_the_filetime(self):
+        moment = datetime.datetime(2026, 12, 2, 10, 11, 12)
+        raw = index_bytes('D:\\pywork\\video\\build', deleted=filetime(moment))
+        self.assertEqual(self.cw._index_deleted(raw), moment)
+
+    def test_index_deleted_gives_up_on_unusable_records(self):
+        cases = {
+            'zero stamp': index_bytes('D:\\a', deleted=0),
+            'too short': index_bytes('D:\\a')[:16],
+            'absurd stamp': index_bytes('D:\\a', deleted=2 ** 63),
+        }
+        for name, raw in cases.items():
+            with self.subTest(name=name):
+                self.assertIsNone(self.cw._index_deleted(raw))
 
 
 class WorkspaceCase(unittest.TestCase):
@@ -331,6 +352,138 @@ class TrashTests(WorkspaceCase):
         self.assertFalse((self.root / 'build').exists())
         self.assertFalse(recycled.exists())
         self.assertIn('抹掉 1 条记录', out)
+
+
+class TrashOnlyTests(WorkspaceCase):
+    """--trash-only 只认回收站记录：候选池、现存文件一概不碰。"""
+
+    def recycle(self, original, payload, name='$I000100', deleted=0):
+        index = self.root / 'trash' / name
+        index.parent.mkdir(parents=True, exist_ok=True)
+        index.write_bytes(index_bytes(original, deleted=deleted))
+        return (str(original), index, payload)
+
+    def test_listing_reports_the_records_without_touching_them(self):
+        payload = self.root / 'trash' / 'build'
+        payload.mkdir(parents=True)
+        (payload / 'x.toc').write_bytes(b'b' * 2048)
+        entries = [self.recycle(self.root / 'build', payload)]
+
+        code, out, _ = self.run_cli('--trash-only', entries=entries)
+
+        self.assertEqual(code, 0)
+        self.assertIn('只列清单', out)
+        self.assertIn('1 条', out)
+        self.assertIn('2.0 KB', out)
+        self.assertIn(str(self.root / 'build'), out)
+        self.assertTrue(payload.exists(), 'a listing must not wipe anything')
+        self.assertTrue(entries[0][1].exists())
+
+    def test_apply_wipes_the_records_and_leaves_existing_files_alone(self):
+        survivor = self.make('dist/Shiying/Shiying.exe', b'e' * 512)
+        payload = self.root / 'trash' / 'release'
+        payload.mkdir(parents=True)
+        (payload / 'Shiying-1.0.0.zip').write_bytes(b'z' * 4096)
+        entries = [self.recycle(self.root / 'dist' / 'release', payload)]
+
+        code, out, err = self.run_cli('--trash-only', '--apply', entries=entries)
+
+        self.assertEqual(code, 0, err)
+        self.assertIn('抹除回收站记录 1 条', out)
+        self.assertFalse(payload.exists())
+        self.assertFalse(entries[0][1].exists())
+        self.assertTrue(survivor.exists(), '--trash-only 不许动现存文件')
+
+    def test_records_outside_the_workspace_are_left_alone(self):
+        outside = self.root / 'trash' / 'elsewhere'
+        outside.mkdir(parents=True)
+        (outside / 'a.bin').write_bytes(b'a' * 32)
+        inside = self.root / 'trash' / 'old'
+        inside.mkdir()
+        (inside / 'b.bin').write_bytes(b'b' * 32)
+        entries = [self.recycle(Path('C:/Elsewhere/video'), outside, '$I000201'),
+                   self.recycle(self.root / 'old', inside, '$I000202')]
+
+        code, _, err = self.run_cli('--trash-only', '--apply', entries=entries)
+
+        self.assertEqual(code, 0, err)
+        self.assertTrue(outside.exists(), 'another project must keep its records')
+        self.assertFalse(inside.exists())
+
+    def test_limit_caps_one_round_and_reports_the_remainder(self):
+        entries, payloads = [], []
+        for i in range(3):
+            payload = self.root / 'trash' / f'blob{i}'
+            payload.mkdir(parents=True)
+            (payload / 'f.bin').write_bytes(b'x' * 100)
+            payloads.append(payload)
+            entries.append(self.recycle(self.root / f'gone{i}', payload, f'$I00030{i}'))
+
+        code, out, err = self.run_cli('--trash-only', '--apply', '--limit', '1', entries=entries)
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len([p for p in payloads if p.exists()]), 2)
+        self.assertIn('再跑一次', out)
+
+    def test_limit_spends_the_round_on_the_largest_records(self):
+        small = self.root / 'trash' / 'small'
+        small.mkdir(parents=True)
+        (small / 's.bin').write_bytes(b's' * 100)
+        big = self.root / 'trash' / 'big'
+        big.mkdir(parents=True)
+        (big / 'b.bin').write_bytes(b'b' * 9000)
+        # 小记录的原始路径更短：按路径排序会先挑到它，只有比体积才会挑到大的
+        entries = [self.recycle(self.root / 'gone-a', small, '$I000401'),
+                   self.recycle(self.root / 'gone-zzz', big, '$I000402')]
+
+        code, out, err = self.run_cli('--trash-only', '--apply', '--limit', '1', entries=entries)
+
+        self.assertEqual(code, 0, err)
+        self.assertFalse(big.exists(), 'the largest record must be the one that goes')
+        self.assertTrue(small.exists())
+
+    def test_orphan_record_costs_only_its_index(self):
+        missing = self.root / 'trash' / 'vanished'  # $R 已不在，只剩 $I
+        entries = [self.recycle(self.root / 'vanished', missing)]
+
+        code, out, err = self.run_cli('--trash-only', '--apply', entries=entries)
+
+        self.assertEqual(code, 0, err)
+        self.assertFalse(entries[0][1].exists())
+        self.assertIn('抹除回收站记录 1 条', out)
+
+    def test_group_and_only_are_refused_instead_of_ignored(self):
+        payload = self.root / 'trash' / 'dist'
+        payload.mkdir(parents=True)
+        entries = [self.recycle(self.root / 'dist', payload)]
+        for flag, extra in (('--group', ['safe']), ('--only', ['dist'])):
+            with self.subTest(flag=flag):
+                code, _, err = self.run_cli('--trash-only', '--apply', flag, *extra, entries=entries)
+                self.assertEqual(code, 2)
+                self.assertIn(flag, err)
+                self.assertTrue(payload.exists())
+
+    def test_json_lists_every_record_with_its_delete_time(self):
+        moment = datetime.datetime(2026, 12, 2, 10, 11, 12)
+        payload = self.root / 'trash' / 'zip'
+        payload.mkdir(parents=True)
+        (payload / 'a.zip').write_bytes(b'q' * 4096)
+        entries = [self.recycle(self.root / 'Shiying-1.0.3.zip', payload,
+                                deleted=filetime(moment))]
+
+        code, out, _ = self.run_cli('--trash-only', '--json', entries=entries)
+
+        self.assertEqual(code, 0)
+        payload_json = json.loads(out)
+        self.assertTrue(payload_json['trash_only'])
+        self.assertEqual(payload_json['total_size'], 4096)
+        self.assertEqual(payload_json['records'][0]['path'], str(self.root / 'Shiying-1.0.3.zip'))
+        self.assertEqual(payload_json['records'][0]['deleted'], moment.isoformat())
+
+    def test_zero_limit_is_rejected_by_the_parser(self):
+        with self.assertRaises(SystemExit) as caught:
+            self.run_cli('--trash-only', '--limit', '0')
+        self.assertEqual(caught.exception.code, 2)
 
 
 if __name__ == '__main__':
