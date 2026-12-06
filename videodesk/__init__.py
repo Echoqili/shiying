@@ -1,3 +1,3 @@
 """拾影 · video downloads and AI notes."""
 
-__version__ = '1.0.4'
+__version__ = '1.0.5'
