@@ -75,9 +75,9 @@ class SettingsPage(QWidget):
         self.provider.currentIndexChanged.connect(self.toggle_provider)
         form.addRow('总结方式', self.provider)
 
-        self.qoder_card, qform = self.section('Qoder', '使用官方 Agent SDK。支持本机 CLI 登录，也可填写个人访问令牌 PAT。')
+        self.qoder_card, qform = self.section('Qoder', '使用官方 Agent SDK。发行版不含 Qoder 运行时，需自行安装后从源码运行，或指定已安装的 CLI。')
         self.add_field(qform, 'qoder_model', '模型（可选）', '留空使用 Qoder 默认模型')
-        self.add_field(qform, 'qoder_cli', 'CLI 路径（可选）', '默认使用内置运行时', picker='file')
+        self.add_field(qform, 'qoder_cli', 'CLI 路径（可选）', '指定你已安装的 qodercli', picker='file')
         self.add_field(qform, 'qoder_pat', 'PAT（可选）', '使用本机登录时可留空', secret=True)
         qrow = QHBoxLayout()
         qrow.addWidget(button('登录 Qoder', self.login, symbol='plus'))
@@ -85,6 +85,7 @@ class SettingsPage(QWidget):
         qrow.addStretch()
         qform.addRow('', qrow)
         qform.addRow('', self.hint('登录会打开 Qoder 官方终端；已有登录态可直接测试。你的密码由 Qoder 管理。'))
+        qform.addRow('', self.hint('未安装 Qoder SDK 时，请改用「自定义 · 兼容 OpenAI 接口」。'))
 
         self.custom_card, cform = self.section('自定义 AI', '填写服务商提供的 API 信息。支持 Chat Completions 兼容接口，包括火山方舟。')
         presets = QHBoxLayout()

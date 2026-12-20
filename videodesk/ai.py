@@ -124,7 +124,8 @@ def complete(prompt, settings):
     except TimeoutError as exc:
         raise RuntimeError('Qoder 响应超时，请检查网络、登录状态或稍后重试。') from exc
     except ImportError as exc:
-        raise RuntimeError('Qoder SDK 未安装，请运行依赖安装或使用自定义 AI 接口。') from exc
+        raise RuntimeError('Qoder SDK 未安装。发行版不含 Qoder 运行时，请在设置里改用「自定义 · 兼容 OpenAI 接口」，'
+                           '或自行安装 qoder-agent-sdk 后从源码运行。') from exc
 
 
 def summarize(transcript, title, settings, emit):

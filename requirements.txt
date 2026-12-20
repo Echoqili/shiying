@@ -1,5 +1,7 @@
 PySide6-Essentials>=6.8,<7
 yt-dlp[default]==2026.11.23
+# 仅从源码运行时需要。Qoder Agent SDK 为专有软件，未获再分发授权，
+# 因此不随发行包分发（见 THIRD_PARTY_NOTICES.md）。仅用自定义 AI 接口可不装。
 qoder-agent-sdk==1.0.17
 requests>=2.32,<3
 playwright>=1.50,<2

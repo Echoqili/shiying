@@ -6,9 +6,13 @@ import sys
 
 root = Path(__file__).resolve().parent.parent
 output = root / 'licenses'
+# 每次重建，避免上一版残留的许可文本被打进发行包。
+if output.is_dir():
+    shutil.rmtree(output)
 output.mkdir(exist_ok=True)
-packages = ['yt-dlp', 'yt-dlp-ejs', 'qoder-agent-sdk', 'requests', 'urllib3', 'certifi', 'charset-normalizer',
-            'idna', 'PySide6', 'shiboken6', 'anyio', 'mcp', 'httpx', 'httpcore', 'pydantic', 'pycryptodomex',
+# qoder-agent-sdk 不打进发行包（专有许可，未获再分发授权），因此不收集其许可文本。
+packages = ['yt-dlp', 'yt-dlp-ejs', 'requests', 'urllib3', 'certifi', 'charset-normalizer',
+            'idna', 'PySide6', 'shiboken6', 'pycryptodomex',
             'mutagen', 'brotli', 'websockets', 'playwright', 'pyee', 'greenlet',
             'PySide6-Essentials', 'PySide6-Addons', 'typing-extensions', 'typing-inspection',
             'pydantic-core', 'annotated-types', 'sniffio', 'h11', 'httpx-sse', 'sse-starlette',
